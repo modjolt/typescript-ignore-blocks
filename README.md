@@ -25,7 +25,7 @@ npm install -D typescript@https://github.com/modjolt/typescript-ignore-blocks/re
 
 Then `npx tsc` as always. Everything else is the TypeScript you know.
 
-**Asked for in** [TypeScript #19573](https://github.com/microsoft/TypeScript/issues/19573), [TypeScript #19139](https://github.com/microsoft/TypeScript/issues/19139).
+**Asked for in** [TypeScript #19573](https://github.com/microsoft/TypeScript/issues/19573) ([our answer](https://github.com/microsoft/TypeScript/issues/19573#issuecomment-7819316096)), [TypeScript #19139](https://github.com/microsoft/TypeScript/issues/19139).
 
 ## Install
 
@@ -96,7 +96,7 @@ send(order);
 | macOS | Native. | 2026-12-17, on a Mac. Code: TypeScript v7.0.2, mod tree `3932f35b3cd0dd0367a1320864a01898e1a9b576`. Evidence: `ignore-blocks/images/ignore-blocks.gif` in that tree. Checks: `blocks-ignore` and `stock-unchanged`. |
 | Linux | The app can run on Linux. | Not recorded. |
 
-Builds the TypeScript 7 compiler with Go 1.26 or newer. The npm downloads at the top need no Go and no ModJolt.
+No Node.js requirement. Builds the TypeScript 7 compiler with Go 1.26 or newer. The npm downloads at the top need no Go and no ModJolt.
 
 ## Licence
 
