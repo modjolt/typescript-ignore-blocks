@@ -17,10 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: mod, persist-credentials: false }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: microsoft/TypeScript, ref: 1e4744d68260a7cb91b62b12edc3f6a2187faaf1, path: ts7, persist-credentials: false } # v7.0.2
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: microsoft/TypeScript, ref: 050880ce59e30b356b686bd3144efe24f875ebc8, path: ts6, persist-credentials: false } # v6.0.3
+      - name: Get Microsoft's source, v7.0.2 and v6.0.3, by commit
+        run: |
+          get() { git init -q $1 && git -C $1 fetch -q --depth 1 https://github.com/microsoft/TypeScript.git $2 && git -C $1 checkout -q FETCH_HEAD && test "$(git -C $1 rev-parse HEAD)" = $2; }
+          get ts7 1e4744d68260a7cb91b62b12edc3f6a2187faaf1
+          get ts6 050880ce59e30b356b686bd3144efe24f875ebc8
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version: '1.27.4', cache: false }
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
