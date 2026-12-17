@@ -93,7 +93,7 @@ send(order);
 | macOS | Native. | 2026-12-17, on a Mac. Code: TypeScript v7.0.2, mod tree `3932f35b3cd0dd0367a1320864a01898e1a9b576`. Evidence: `ignore-blocks/images/ignore-blocks.gif` in that tree. Checks: `blocks-ignore` and `stock-unchanged`. |
 | Linux | The app can run on Linux. | Not recorded. |
 
-Builds the TypeScript 7 compiler with Go 1.26 or newer. The npm downloads at the top need no Go and no ModJolt.
+Builds the TypeScript 7 compiler with Go 1.26 or newer.
 
 ## Licence
 
