@@ -1,0 +1,104 @@
+{
+  "apexMod": 2,
+  "minEngine": "0.1.0",
+  "madeWith": "0.4.0-rc.6",
+  "id": "ignore-blocks",
+  "title": "I want to ignore TypeScript errors in a whole block, with @ts-ignore-start…",
+  "app": "microsoft/TypeScript",
+  "upstream": "https://github.com/microsoft/TypeScript",
+  "base": {
+    "ref": "v7.0.2",
+    "sha": "1e4744d68260a7cb91b62b12edc3f6a2187faaf1"
+  },
+  "requires": [],
+  "checks": [
+    {
+      "name": "blocks-ignore",
+      "run": "sh \"$MODJOLT_CHECKS/blocks.sh\"",
+      "timeout": 120
+    },
+    {
+      "name": "stock-unchanged",
+      "run": "sh \"$MODJOLT_CHECKS/stock-unchanged.sh\"",
+      "timeout": 120
+    }
+  ],
+  "files": [
+    "tsc/internal/ast/ast.go",
+    "tsc/internal/compiler/program.go",
+    "tsc/internal/diagnostics/diagnostics_generated.go",
+    "tsc/internal/diagnostics/extraDiagnosticMessages.json",
+    "tsc/internal/scanner/scanner.go",
+    "tsc/testdata/baselines/reference/compiler/tsIgnoreBlocks.errors.txt",
+    "tsc/testdata/tests/cases/compiler/tsIgnoreBlocks.ts"
+  ],
+  "guards": [
+    "stock-unchanged"
+  ],
+  "evidence": {
+    "state": "verified",
+    "proven": [
+      "blocks-ignore"
+    ],
+    "guards": [
+      "stock-unchanged"
+    ],
+    "on": {
+      "version": "v7.0.2",
+      "commit": "1e4744d68260a7cb91b62b12edc3f6a2187faaf1",
+      "os": "darwin-arm64",
+      "osVersion": "27.3",
+      "node": "22.22.1",
+      "date": "2026-12-17"
+    },
+    "record": {
+      "status": "verified",
+      "state": "verified",
+      "ref": "v7.0.2",
+      "commit": "1e4744d68260a7cb91b62b12edc3f6a2187faaf1",
+      "content": "49a20ec5a5fce08e90886c0dc82210f6b7a7c07fff70ef518018ca88d11803a0",
+      "refKind": "tag",
+      "env": {
+        "os": "darwin",
+        "arch": "arm64",
+        "where": "host",
+        "osVersion": "27.3"
+      },
+      "checks": [
+        {
+          "name": "blocks-ignore",
+          "role": "proof",
+          "result": "pass"
+        },
+        {
+          "name": "stock-unchanged",
+          "role": "guard",
+          "result": "pass"
+        }
+      ],
+      "date": "2026-12-17",
+      "exact": true
+    }
+  },
+  "setup": {
+    "install": "cd tsc && go mod download",
+    "test": "npm test",
+    "hints": [
+      "package.json has a build script (npm run build:compiler && npm run build:tests). If the app must be built before it runs: modjolt config build \"npm run build\""
+    ],
+    "run": "node {copy}/bin/tsc",
+    "build": "cd tsc && go build -trimpath -o \"$MODJOLT_BUILD/tsc\" ./cmd/tsgo"
+  },
+  "hash": "49a20ec5a5fce08e90886c0dc82210f6b7a7c07fff70ef518018ca88d11803a0",
+  "listing": {
+    "description": "I want to ignore TypeScript errors in a whole block, with @ts-ignore-start…, for microsoft/TypeScript v7.0.2. Community mod. Not reviewed by ModJolt. Runs on macOS. Linux not recorded.",
+    "topics": [
+      "vibe-modding",
+      "modjolt-mod",
+      "typescript-mod",
+      "typescript",
+      "javascript",
+      "cli"
+    ]
+  }
+}

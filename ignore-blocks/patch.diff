@@ -1,0 +1,547 @@
+diff --git a/tsc/internal/ast/ast.go b/tsc/internal/ast/ast.go
+index 6dcd606b57e563537f10dd2406f6aa12280f7b14..8f94ed7c67cd6ba462206d7d9b2f84b6e9a5e563 100644
+--- a/tsc/internal/ast/ast.go
++++ b/tsc/internal/ast/ast.go
+@@ -2384,11 +2384,16 @@ const (
+ 	CommentDirectiveKindUnknown CommentDirectiveKind = iota
+ 	CommentDirectiveKindExpectError
+ 	CommentDirectiveKindIgnore
++	CommentDirectiveKindExpectErrorStart
++	CommentDirectiveKindExpectErrorEnd
++	CommentDirectiveKindIgnoreStart
++	CommentDirectiveKindIgnoreEnd
+ )
+ 
+ type CommentDirective struct {
+-	Loc  core.TextRange
+-	Kind CommentDirectiveKind
++	Loc   core.TextRange
++	Kind  CommentDirectiveKind
++	Codes []int32 // The only errors the directive is about, from `@ts-ignore TS2345`. Empty: all errors.
+ }
+ 
+ // SourceFile
+diff --git a/tsc/internal/compiler/program.go b/tsc/internal/compiler/program.go
+index 74b2504d9ec081f52d0f60c89ae9af2c39aad0aa..5f78b78fab0d36e1d03867b70e6470dc8368da5d 100644
+--- a/tsc/internal/compiler/program.go
++++ b/tsc/internal/compiler/program.go
+@@ -1350,50 +1350,141 @@ func (p *Program) getBindAndCheckDiagnosticsWithChecker(ctx context.Context, fil
+ 		diags = append(diags, sourceFile.JSDocDiagnostics()...)
+ 	}
+ 
+-	filtered, directivesByLine := p.getDiagnosticsWithPrecedingDirectives(sourceFile, diags)
+-	for _, directive := range directivesByLine {
+-		// Above we changed all used directive kinds to @ts-ignore, so any @ts-expect-error directives that
+-		// remain are unused and thus errors.
+-		if directive.Kind == ast.CommentDirectiveKindExpectError {
+-			filtered = append(filtered, ast.NewDiagnostic(sourceFile, directive.Loc, diagnostics.Unused_ts_expect_error_directive))
+-		}
+-	}
+-	return filtered
++	filtered, directives := p.getDiagnosticsWithPrecedingDirectives(sourceFile, diags)
++	return append(filtered, directives.errors(sourceFile)...)
+ }
+ 
+-func (p *Program) getDiagnosticsWithPrecedingDirectives(sourceFile *ast.SourceFile, diags []*ast.Diagnostic) ([]*ast.Diagnostic, map[int]ast.CommentDirective) {
++func (p *Program) getDiagnosticsWithPrecedingDirectives(sourceFile *ast.SourceFile, diags []*ast.Diagnostic) ([]*ast.Diagnostic, *commentDirectives) {
+ 	if len(sourceFile.CommentDirectives) == 0 {
+ 		return diags, nil
+ 	}
+-	// Build map of directives by line number
+-	directivesByLine := make(map[int]ast.CommentDirective)
+-	for _, directive := range sourceFile.CommentDirectives {
+-		line := scanner.GetECMALineOfPosition(sourceFile, directive.Loc.Pos())
+-		directivesByLine[line] = directive
+-	}
+-	lineStarts := scanner.GetECMALineStarts(sourceFile)
++	directives := newCommentDirectives(sourceFile)
+ 	filtered := make([]*ast.Diagnostic, 0, len(diags))
+ 	for _, diagnostic := range diags {
+-		ignoreDiagnostic := false
+-		for line := scanner.ComputeLineOfPosition(lineStarts, diagnostic.Pos()) - 1; line >= 0; line-- {
+-			// If line contains a @ts-ignore or @ts-expect-error directive, ignore this diagnostic and change
+-			// the directive kind to @ts-ignore to indicate it was used.
+-			if directive, ok := directivesByLine[line]; ok {
+-				ignoreDiagnostic = true
+-				directive.Kind = ast.CommentDirectiveKindIgnore
+-				directivesByLine[line] = directive
+-				break
+-			}
+-			// Stop searching backwards when we encounter a line that isn't blank or a comment.
+-			if !isCommentOrBlankLine(sourceFile.Text(), int(lineStarts[line])) {
+-				break
++		if !directives.ignores(sourceFile, diagnostic) {
++			filtered = append(filtered, diagnostic)
++		}
++	}
++	return filtered, directives
++}
++
++// blockDirective is a pair of comments around a block of code.
++type blockDirective struct {
++	name       string
++	start, end ast.CommentDirectiveKind
++}
++
++var blockDirectives = []blockDirective{
++	{"@ts-ignore", ast.CommentDirectiveKindIgnoreStart, ast.CommentDirectiveKindIgnoreEnd},
++	{"@ts-expect-error", ast.CommentDirectiveKindExpectErrorStart, ast.CommentDirectiveKindExpectErrorEnd},
++}
++
++func blockOf(kind ast.CommentDirectiveKind) *blockDirective {
++	for i := range blockDirectives {
++		if b := &blockDirectives[i]; b.start == kind || b.end == kind {
++			return b
++		}
++	}
++	return nil
++}
++
++// commentDirectives are the `@ts-ignore` and `@ts-expect-error` comments of a file, and which of them did something.
++type commentDirectives struct {
++	// Comments for the next line, by their own line.
++	byLine map[int]*commentDirective
++	// Comments for everything up to the matching end. A block inside another one comes after it.
++	blocks []*commentDirective
++	// Starts without an end, and ends without a start.
++	unmatched []*commentDirective
++}
++
++type commentDirective struct {
++	ast.CommentDirective
++	end  int // of a block: where its end comment begins
++	used bool
++}
++
++func newCommentDirectives(sourceFile *ast.SourceFile) *commentDirectives {
++	result := &commentDirectives{byLine: make(map[int]*commentDirective)}
++	var open []*commentDirective
++	for _, d := range sourceFile.CommentDirectives {
++		directive := &commentDirective{CommentDirective: d}
++		switch d.Kind {
++		case ast.CommentDirectiveKindIgnoreStart, ast.CommentDirectiveKindExpectErrorStart:
++			// Until its end is found, a block goes on to the end of the file.
++			directive.end = len(sourceFile.Text()) + 1
++			open = append(open, directive)
++			result.blocks = append(result.blocks, directive)
++		case ast.CommentDirectiveKindIgnoreEnd, ast.CommentDirectiveKindExpectErrorEnd:
++			if last := len(open) - 1; last >= 0 && blockOf(open[last].Kind) == blockOf(d.Kind) {
++				open[last].end = d.Loc.Pos()
++				open = open[:last]
++			} else {
++				result.unmatched = append(result.unmatched, directive)
+ 			}
++		default:
++			result.byLine[scanner.GetECMALineOfPosition(sourceFile, d.Loc.Pos())] = directive
+ 		}
+-		if !ignoreDiagnostic {
+-			filtered = append(filtered, diagnostic)
++	}
++	result.unmatched = append(result.unmatched, open...)
++	return result
++}
++
++func (d *commentDirective) isAbout(diagnostic *ast.Diagnostic) bool {
++	return len(d.Codes) == 0 || slices.Contains(d.Codes, diagnostic.Code())
++}
++
++// ignores tells whether a comment says to ignore the diagnostic, and marks that comment as used.
++func (c *commentDirectives) ignores(sourceFile *ast.SourceFile, diagnostic *ast.Diagnostic) bool {
++	lineStarts := scanner.GetECMALineStarts(sourceFile)
++	for line := scanner.ComputeLineOfPosition(lineStarts, diagnostic.Pos()) - 1; line >= 0; line-- {
++		if directive := c.byLine[line]; directive != nil && directive.isAbout(diagnostic) {
++			directive.used = true
++			return true
++		}
++		// Stop searching backwards when we encounter a line that isn't blank or a comment.
++		if !isCommentOrBlankLine(sourceFile.Text(), int(lineStarts[line])) {
++			break
++		}
++	}
++	// The innermost block that is about this error takes it.
++	for _, block := range slices.Backward(c.blocks) {
++		if block.Loc.End() <= diagnostic.Pos() && diagnostic.Pos() < block.end && block.isAbout(diagnostic) {
++			block.used = true
++			return true
+ 		}
+ 	}
+-	return filtered, directivesByLine
++	return false
++}
++
++// errors reports the comments that are wrong: an error was expected and there is none, or half of a block is missing.
++func (c *commentDirectives) errors(sourceFile *ast.SourceFile) []*ast.Diagnostic {
++	if c == nil {
++		return nil
++	}
++	var result []*ast.Diagnostic
++	report := func(d *commentDirective, message *diagnostics.Message, args ...any) {
++		result = append(result, ast.NewDiagnostic(sourceFile, d.Loc, message, args...))
++	}
++	for _, d := range c.byLine {
++		if d.Kind == ast.CommentDirectiveKindExpectError && !d.used {
++			report(d, diagnostics.Unused_ts_expect_error_directive)
++		}
++	}
++	for _, d := range c.blocks {
++		if d.Kind == ast.CommentDirectiveKindExpectErrorStart && !d.used {
++			report(d, diagnostics.Unused_ts_expect_error_directive)
++		}
++	}
++	for _, d := range c.unmatched {
++		block := blockOf(d.Kind)
++		if d.Kind == block.start {
++			report(d, diagnostics.X_0_has_no_matching_1, block.name+"-start", block.name+"-end")
++		} else {
++			report(d, diagnostics.X_0_has_no_matching_1, block.name+"-end", block.name+"-start")
++		}
++	}
++	return result
+ }
+ 
+ func (p *Program) getDeclarationDiagnosticsForFile(ctx context.Context, sourceFile *ast.SourceFile) []*ast.Diagnostic {
+diff --git a/tsc/internal/diagnostics/diagnostics_generated.go b/tsc/internal/diagnostics/diagnostics_generated.go
+index 86ffdcea417e6081d3d58bebd55ba1eddc7d0a03..f21b6f65976610a7692201d48d97579b62684af5 100644
+--- a/tsc/internal/diagnostics/diagnostics_generated.go
++++ b/tsc/internal/diagnostics/diagnostics_generated.go
+@@ -4310,6 +4310,8 @@ var Sort_Imports = &Message{code: 100018, category: CategoryMessage, key: "Sort_
+ 
+ var JSDoc_comment = &Message{code: 100019, category: CategoryMessage, key: "JSDoc_comment_100019", text: "JSDoc comment"}
+ 
++var X_0_has_no_matching_1 = &Message{code: 100020, category: CategoryError, key: "_0_has_no_matching_1_100020", text: "'{0}' has no matching '{1}'."}
++
+ func keyToMessage(key Key) *Message {
+ 	switch key {
+ 	case "Unterminated_string_literal_1002":
+@@ -8620,6 +8622,8 @@ func keyToMessage(key Key) *Message {
+ 		return Sort_Imports
+ 	case "JSDoc_comment_100019":
+ 		return JSDoc_comment
++	case "_0_has_no_matching_1_100020":
++		return X_0_has_no_matching_1
+ 	default:
+ 		return nil
+ 	}
+diff --git a/tsc/internal/diagnostics/extraDiagnosticMessages.json b/tsc/internal/diagnostics/extraDiagnosticMessages.json
+index 10ea4408af64e4a1848021f53ee40d3cad5985d2..da820fc9264c71ade1d4d7882366befc5705cef5 100644
+--- a/tsc/internal/diagnostics/extraDiagnosticMessages.json
++++ b/tsc/internal/diagnostics/extraDiagnosticMessages.json
+@@ -130,5 +130,9 @@
+     "JSDoc comment": {
+         "category": "Message",
+         "code": 100019
++    },
++    "'{0}' has no matching '{1}'.": {
++        "category": "Error",
++        "code": 100020
+     }
+ }
+diff --git a/tsc/internal/scanner/scanner.go b/tsc/internal/scanner/scanner.go
+index c4617fd31a11dd25d900edd21e35bf4c1e20b50f..8f02bc2847f5eb2b80c1069a3e7d20b9b8eee0a6 100644
+--- a/tsc/internal/scanner/scanner.go
++++ b/tsc/internal/scanner/scanner.go
+@@ -993,21 +993,66 @@ func (s *Scanner) processCommentDirective(start int, end int, multiline bool) {
+ 	for pos < end && (s.text[pos] == ' ' || s.text[pos] == '\t') {
+ 		pos++
+ 	}
+-	// Directive must start with '@'
+-	if !(pos < end && s.text[pos] == '@') {
++	kind, codes := parseCommentDirective(s.text[pos:end])
++	if kind == ast.CommentDirectiveKindUnknown {
+ 		return
+ 	}
+-	pos++
+-	var kind ast.CommentDirectiveKind
+-	switch {
+-	case strings.HasPrefix(s.text[pos:], "ts-expect-error"):
+-		kind = ast.CommentDirectiveKindExpectError
+-	case strings.HasPrefix(s.text[pos:], "ts-ignore"):
+-		kind = ast.CommentDirectiveKindIgnore
+-	default:
+-		return
++	s.commentDirectives = append(s.commentDirectives, ast.CommentDirective{Loc: core.NewTextRange(start, end), Kind: kind, Codes: codes})
++}
++
++// The block forms come first: each of them begins with the name of a form for one line.
++var commentDirectiveNames = []struct {
++	name string
++	kind ast.CommentDirectiveKind
++}{
++	{"@ts-expect-error-start", ast.CommentDirectiveKindExpectErrorStart},
++	{"@ts-expect-error-end", ast.CommentDirectiveKindExpectErrorEnd},
++	{"@ts-ignore-start", ast.CommentDirectiveKindIgnoreStart},
++	{"@ts-ignore-end", ast.CommentDirectiveKindIgnoreEnd},
++	{"@ts-expect-error", ast.CommentDirectiveKindExpectError},
++	{"@ts-ignore", ast.CommentDirectiveKindIgnore},
++}
++
++// parseCommentDirective reads the directive at the start of a comment's text, and the error codes that follow it.
++func parseCommentDirective(text string) (ast.CommentDirectiveKind, []int32) {
++	for _, d := range commentDirectiveNames {
++		rest, ok := strings.CutPrefix(text, d.name)
++		if !ok {
++			continue
++		}
++		forLine := d.kind == ast.CommentDirectiveKindExpectError || d.kind == ast.CommentDirectiveKindIgnore
++		if !forLine && rest != "" && isNameChar(rest[0]) {
++			// `@ts-ignore-starting` is what it always was: `@ts-ignore` and some text.
++			continue
++		}
++		return d.kind, parseDirectiveCodes(rest)
+ 	}
+-	s.commentDirectives = append(s.commentDirectives, ast.CommentDirective{Loc: core.NewTextRange(start, end), Kind: kind})
++	return ast.CommentDirectiveKindUnknown, nil
++}
++
++// parseDirectiveCodes reads `TS2345`, `TS2345, TS2554` or `ts(2345)`, the way errors show their codes, up to the first word
++// that is not a code. The rest of the comment is the reason, and is not read: `@ts-ignore TS2345: wrong in their types`.
++func parseDirectiveCodes(text string) []int32 {
++	var codes []int32
++	text = strings.TrimLeft(text, " \t:-([")
++	for len(text) > 2 && strings.EqualFold(text[:2], "ts") {
++		digits := strings.TrimPrefix(text[2:], "(")
++		n := 0
++		for n < len(digits) && digits[n] >= '0' && digits[n] <= '9' {
++			n++
++		}
++		if n < 4 || n > 6 || n < len(digits) && isNameChar(digits[n]) {
++			break
++		}
++		code, _ := strconv.Atoi(digits[:n])
++		codes = append(codes, int32(code))
++		text = strings.TrimLeft(digits[n:], " \t,)")
++	}
++	return codes
++}
++
++func isNameChar(c byte) bool {
++	return c == '-' || c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+ }
+ 
+ func (s *Scanner) ReScanLessThanToken() ast.Kind {
+diff --git a/tsc/testdata/baselines/reference/compiler/tsIgnoreBlocks.errors.txt b/tsc/testdata/baselines/reference/compiler/tsIgnoreBlocks.errors.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c84624af71e2057515e14c099bae2511ae3c6d02
+--- /dev/null
++++ b/tsc/testdata/baselines/reference/compiler/tsIgnoreBlocks.errors.txt
+@@ -0,0 +1,127 @@
++a.ts(7,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++a.ts(11,10): error TS2554: Expected 1 arguments, but got 2.
++a.ts(27,1): error TS2578: Unused '@ts-expect-error' directive.
++a.ts(32,1): error TS2578: Unused '@ts-expect-error' directive.
++codes.ts(4,10): error TS2554: Expected 1 arguments, but got 2.
++codes.ts(11,1): error TS2578: Unused '@ts-expect-error' directive.
++codes.ts(12,10): error TS2554: Expected 1 arguments, but got 2.
++jsx.tsx(8,12): error TS2322: Type 'string' is not assignable to type 'number'.
++unmatched.ts(1,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++unmatched.ts(2,1): error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++unmatched.ts(3,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++unmatched.ts(4,1): error TS100020: '@ts-expect-error-start' has no matching '@ts-expect-error-end'.
++unmatched.ts(6,1): error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++unmatched.ts(7,1): error TS100020: '@ts-ignore-start' has no matching '@ts-ignore-end'.
++
++
++==== takes.d.ts (0 errors) ====
++    declare function takes(n: number): void;
++    
++==== a.ts (4 errors) ====
++    // @ts-ignore-start
++    import { nothing } from "not-installed";
++    import {
++        more,
++    } from "also-not-installed";
++    // @ts-ignore-end
++    takes("the line after a block");
++          ~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++    
++    /* @ts-ignore-start TS2345: only this error */
++    takes("one");
++    takes(1, 2);
++             ~
++!!! error TS2554: Expected 1 arguments, but got 2.
++    /* @ts-ignore-end */
++    
++    // @ts-ignore-start
++    // @ts-ignore-start TS2554
++    takes("outer block");
++    takes(1, 2);
++    // @ts-ignore-end
++    takes("outer block");
++    // @ts-ignore-end
++    
++    // @ts-expect-error-start
++    takes("one");
++    takes("two");
++    // @ts-expect-error-end
++    
++    // @ts-expect-error-start
++    ~~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS2578: Unused '@ts-expect-error' directive.
++    takes(1);
++    // @ts-expect-error-end
++    
++    // @ts-ignore-start
++    // @ts-expect-error
++    ~~~~~~~~~~~~~~~~~~~
++!!! error TS2578: Unused '@ts-expect-error' directive.
++    takes(1);
++    // @ts-ignore-end
++    
++==== codes.ts (3 errors) ====
++    // @ts-ignore TS2345
++    takes("ignored");
++    // @ts-ignore TS2345
++    takes(1, 2);
++             ~
++!!! error TS2554: Expected 1 arguments, but got 2.
++    // @ts-ignore TS2345, TS2554
++    takes(1, 2);
++    // @ts-ignore: TS2345 (their types are wrong)
++    takes("ignored");
++    // @ts-expect-error ts(2554)
++    takes(1, 2);
++    // @ts-expect-error TS2345
++    ~~~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS2578: Unused '@ts-expect-error' directive.
++    takes(1, 2);
++             ~
++!!! error TS2554: Expected 1 arguments, but got 2.
++    // @ts-ignore TS2345
++    // @ts-ignore TS2554
++    takes(1, 2);
++    // @ts-ignore TS4 is not a code
++    takes("ignored");
++    // @ts-ignore see TS2554
++    takes("ignored");
++    
++==== unmatched.ts (6 errors) ====
++    takes("before");
++          ~~~~~~~~
++!!! error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++    // @ts-ignore-end
++    ~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++    takes("between");
++          ~~~~~~~~~
++!!! error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++    // @ts-expect-error-start
++    ~~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-expect-error-start' has no matching '@ts-expect-error-end'.
++    takes("expected");
++    // @ts-ignore-end
++    ~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++    // @ts-ignore-start
++    ~~~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-ignore-start' has no matching '@ts-ignore-end'.
++    takes("to the end of the file");
++    
++==== jsx.tsx (1 errors) ====
++    declare namespace JSX { interface IntrinsicElements { b: { n: number; children?: any } } interface Element {} }
++    const x = (
++        <b n={1}>
++            {/* @ts-ignore-start */}
++            <b n="1" />
++            <b n="2" />
++            {/* @ts-ignore-end */}
++            <b n="3" />
++               ~
++!!! error TS2322: Type 'string' is not assignable to type 'number'.
++!!! related TS6500 jsx.tsx:1:60: The expected type comes from property 'n' which is declared here on type '{ n: number; children?: any; }'
++        </b>
++    );
++    
+\ No newline at end of file
+diff --git a/tsc/testdata/tests/cases/compiler/tsIgnoreBlocks.ts b/tsc/testdata/tests/cases/compiler/tsIgnoreBlocks.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b5c285e728d809b0a0d4f332fd00f8bbd736be8d
+--- /dev/null
++++ b/tsc/testdata/tests/cases/compiler/tsIgnoreBlocks.ts
+@@ -0,0 +1,86 @@
++// @strict: true
++// @noEmit: true
++// @jsx: preserve
++// @noTypesAndSymbols: true
++// @filename: takes.d.ts
++declare function takes(n: number): void;
++
++// @filename: a.ts
++
++// @ts-ignore-start
++import { nothing } from "not-installed";
++import {
++    more,
++} from "also-not-installed";
++// @ts-ignore-end
++takes("the line after a block");
++
++/* @ts-ignore-start TS2345: only this error */
++takes("one");
++takes(1, 2);
++/* @ts-ignore-end */
++
++// @ts-ignore-start
++// @ts-ignore-start TS2554
++takes("outer block");
++takes(1, 2);
++// @ts-ignore-end
++takes("outer block");
++// @ts-ignore-end
++
++// @ts-expect-error-start
++takes("one");
++takes("two");
++// @ts-expect-error-end
++
++// @ts-expect-error-start
++takes(1);
++// @ts-expect-error-end
++
++// @ts-ignore-start
++// @ts-expect-error
++takes(1);
++// @ts-ignore-end
++
++// @filename: codes.ts
++// @ts-ignore TS2345
++takes("ignored");
++// @ts-ignore TS2345
++takes(1, 2);
++// @ts-ignore TS2345, TS2554
++takes(1, 2);
++// @ts-ignore: TS2345 (their types are wrong)
++takes("ignored");
++// @ts-expect-error ts(2554)
++takes(1, 2);
++// @ts-expect-error TS2345
++takes(1, 2);
++// @ts-ignore TS2345
++// @ts-ignore TS2554
++takes(1, 2);
++// @ts-ignore TS4 is not a code
++takes("ignored");
++// @ts-ignore see TS2554
++takes("ignored");
++
++// @filename: unmatched.ts
++takes("before");
++// @ts-ignore-end
++takes("between");
++// @ts-expect-error-start
++takes("expected");
++// @ts-ignore-end
++// @ts-ignore-start
++takes("to the end of the file");
++
++// @filename: jsx.tsx
++declare namespace JSX { interface IntrinsicElements { b: { n: number; children?: any } } interface Element {} }
++const x = (
++    <b n={1}>
++        {/* @ts-ignore-start */}
++        <b n="1" />
++        <b n="2" />
++        {/* @ts-ignore-end */}
++        <b n="3" />
++    </b>
++);
