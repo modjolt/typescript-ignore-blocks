@@ -11,16 +11,19 @@
 
 [1,829 people asked for blocks](https://github.com/microsoft/TypeScript/issues/19573) and [689 for error codes](https://github.com/microsoft/TypeScript/issues/19139). Both requests have been open since October 2017 (counted on 2026-12-17).
 
-**Downloads for npm are on the way.** Until then, build TypeScript 7 with the change yourself. It needs Go 1.26 or newer:
+**Try it now.** In your project, TypeScript 7:
 
 ```bash
-git clone --depth 1 -b v7.0.2 https://github.com/microsoft/TypeScript.git typescript-blocks
-cd typescript-blocks
-curl -fsSL https://raw.githubusercontent.com/modjolt/typescript-ignore-blocks/main/ignore-blocks/patch.diff | git apply
-cd tsc && go build -o ../tsc-blocks ./cmd/tsgo
+npm install -D typescript@https://github.com/modjolt/typescript-ignore-blocks/releases/download/v1/typescript-7.0.2.tgz
 ```
 
-Then run `tsc-blocks` in place of `tsc`.
+or TypeScript 6:
+
+```bash
+npm install -D typescript@https://github.com/modjolt/typescript-ignore-blocks/releases/download/v1/typescript-6.0.3.tgz
+```
+
+Then `npx tsc` as always. Everything else is the TypeScript you know.
 
 **Asked for in** [TypeScript #19573](https://github.com/microsoft/TypeScript/issues/19573), [TypeScript #19139](https://github.com/microsoft/TypeScript/issues/19139).
 
@@ -66,7 +69,7 @@ send(order);
 
 **You cannot forget the end.** A start without an end, or an end without a start, is an error.
 
-**In the editor.** For TypeScript 6 in VS Code, set `"js/ts.tsdk.path": "./node_modules/typescript/lib"` in the workspace settings and choose the workspace version with the command TypeScript: Select TypeScript Version. The picture above is VS Code with the 6.0.3 patch. For TypeScript 7, Microsoft's extension takes `"js/ts.tsdk.path": "./node_modules/typescript"`; its language server was tested by itself, not inside that extension.
+**In the editor.** For TypeScript 6 in VS Code, set `"js/ts.tsdk.path": "./node_modules/typescript/lib"` in the workspace settings and choose the workspace version with the command TypeScript: Select TypeScript Version. The picture above is VS Code with the 6.0.3 download. For TypeScript 7, Microsoft's extension takes `"js/ts.tsdk.path": "./node_modules/typescript"`; its language server was tested by itself, not inside that extension.
 
 **Good to know.**
 
@@ -76,7 +79,7 @@ send(order);
 - Only type errors are ignored. Syntax errors, and errors about writing `.d.ts` files, are still shown, as with `@ts-ignore` today.
 - It is made for 7.0.2 and 6.0.3. To go back, install `typescript@7.0.2` or `typescript@6.0.3`.
 
-**TypeScript 6.** The patch for 6.0.3 is [here](build/typescript-6.0.3.diff).
+**Where the downloads come from.** [A public workflow](https://github.com/modjolt/typescript-ignore-blocks/blob/main/.github/workflows/release.yml) builds them from Microsoft's source and the two patches here ([7.0.2](ignore-blocks/patch.diff), [6.0.3](build/typescript-6.0.3.diff)), then tries them on Linux, Windows and macOS before the release. For version 1, GitHub had no free Mac with Apple silicon, so the same files were tried on one by hand. `gh attestation verify <file> --repo modjolt/typescript-ignore-blocks` shows where a file was built.
 
 **Tests.** TypeScript 6.0.3's own 106,376 tests pass with the patch. TypeScript 7.0.2's compiler and editor tests pass too. On the source of VS Code, both versions report exactly the same errors with and without the patch.
 
@@ -93,7 +96,7 @@ send(order);
 | macOS | Native. | 2026-12-17, on a Mac. Code: TypeScript v7.0.2, mod tree `3932f35b3cd0dd0367a1320864a01898e1a9b576`. Evidence: `ignore-blocks/images/ignore-blocks.gif` in that tree. Checks: `blocks-ignore` and `stock-unchanged`. |
 | Linux | The app can run on Linux. | Not recorded. |
 
-Builds the TypeScript 7 compiler with Go 1.26 or newer.
+Builds the TypeScript 7 compiler with Go 1.26 or newer. The npm downloads at the top need no Go and no ModJolt.
 
 ## Licence
 
