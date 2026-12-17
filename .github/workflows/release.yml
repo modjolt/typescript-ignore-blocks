@@ -1,0 +1,90 @@
+# Builds the downloads from Microsoft's source and the patches in this repository, tries them on six kinds of computer,
+# and only then makes the release. Started by a tag, or by hand to build and try without a release.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: mod, persist-credentials: false }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: microsoft/TypeScript, ref: 1e4744d68260a7cb91b62b12edc3f6a2187faaf1, path: ts7, persist-credentials: false } # v7.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: microsoft/TypeScript, ref: 050880ce59e30b356b686bd3144efe24f875ebc8, path: ts6, persist-credentials: false } # v6.0.3
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version: '1.27.4', cache: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - name: Apply the patches
+        run: |
+          git -C ts7 apply "$PWD/mod/ignore-blocks/patch.diff"
+          git -C ts6 apply "$PWD/mod/build/typescript-6.0.3.diff"
+      - name: Build TypeScript 7
+        run: |
+          for t in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            os=${t%/*}; arch=${t#*/}; ext=; [ $os != windows ] || ext=.exe
+            (cd ts7/tsc && CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=false -tags noembed \
+              -ldflags "-s -w -X github.com/microsoft/typescript-go/internal/core.version=7.0.2+blocks.1" -o ../../bin7/$os-$arch/tsc$ext ./cmd/tsgo)
+          done
+      - name: Test TypeScript 7 (its compiler tests)
+        run: cd ts7/tsc && go test ./internal/testrunner ./internal/compiler ./internal/scanner ./internal/ls/...
+      - name: Build TypeScript 6
+        run: cd ts6 && npm ci --ignore-scripts && npx hereby local
+      - name: Pack
+        run: |
+          mkdir orig && cd orig
+          npm pack --silent typescript@6.0.3 typescript@7.0.2 @typescript/typescript-{darwin-arm64,darwin-x64,linux-x64,linux-arm64,win32-x64,win32-arm64}@7.0.2
+          cd ..
+          python3 -I mod/build/pack.py http://localhost:8791 try
+          python3 -I mod/build/pack.py "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" dist
+          cd dist && sha256sum *.tgz | tee SHA256SUMS.txt
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'none' }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: github.ref_type == 'tag'
+        with: { subject-path: 'dist/*.tgz' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: try, path: try }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: dist, path: dist }
+  try:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: try, path: try }
+      - run: node build/try.mjs try 7.0.2
+      - run: node build/try.mjs try 6.0.3
+  release:
+    if: github.ref_type == 'tag'
+    needs: try
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: dist, path: dist }
+      - run: gh release create "$TAG" dist/* --verify-tag --title "TypeScript 7.0.2 and 6.0.3 with @ts-ignore blocks" --notes-file build/release-notes.md
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}

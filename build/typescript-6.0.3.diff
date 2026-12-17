@@ -1,0 +1,533 @@
+diff --git a/src/compiler/diagnosticMessages.json b/src/compiler/diagnosticMessages.json
+index 46c280799..144f106b8 100644
+--- a/src/compiler/diagnosticMessages.json
++++ b/src/compiler/diagnosticMessages.json
+@@ -8555,5 +8555,9 @@
+     "'{0}' is not a valid meta-property for keyword 'import'. Did you mean 'meta' or 'defer'?": {
+         "category": "Error",
+         "code": 18061
++    },
++    "'{0}' has no matching '{1}'.": {
++        "category": "Error",
++        "code": 100020
+     }
+ }
+diff --git a/src/compiler/parser.ts b/src/compiler/parser.ts
+index 68133ac5f..43ccf80b4 100644
+--- a/src/compiler/parser.ts
++++ b/src/compiler/parser.ts
+@@ -10047,7 +10047,7 @@ namespace IncrementalParser {
+         let commentDirectives: CommentDirective[] | undefined;
+         let addedNewlyScannedDirectives = false;
+         for (const directive of oldDirectives) {
+-            const { range, type } = directive;
++            const { range } = directive;
+             // Range before the change
+             if (range.end < changeStart) {
+                 commentDirectives = append(commentDirectives, directive);
+@@ -10057,8 +10057,8 @@ namespace IncrementalParser {
+                 // Node is entirely past the change range.  We need to move both its pos and
+                 // end, forward or backward appropriately.
+                 const updatedDirective: CommentDirective = {
++                    ...directive,
+                     range: { pos: range.pos + delta, end: range.end + delta },
+-                    type,
+                 };
+                 commentDirectives = append(commentDirectives, updatedDirective);
+                 if (aggressiveChecks) {
+diff --git a/src/compiler/program.ts b/src/compiler/program.ts
+index b44a155f0..ec6360005 100644
+--- a/src/compiler/program.ts
++++ b/src/compiler/program.ts
+@@ -18,6 +18,7 @@ import {
+     commandLineOptionOfCustomType,
+     CommentDirective,
+     CommentDirectivesMap,
++    CommentDirectiveType,
+     compareDataObjects,
+     comparePaths,
+     compareValues,
+@@ -2936,6 +2937,11 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         for (const errorExpectation of directives.getUnusedExpectations()) {
+             diagnostics.push(createDiagnosticForRange(sourceFile, errorExpectation.range, Diagnostics.Unused_ts_expect_error_directive));
+         }
++        for (const { range, type } of directives.getUnmatched()) {
++            const name = type === CommentDirectiveType.IgnoreStart || type === CommentDirectiveType.IgnoreEnd ? "@ts-ignore" : "@ts-expect-error";
++            const isStart = type === CommentDirectiveType.IgnoreStart || type === CommentDirectiveType.ExpectErrorStart;
++            diagnostics.push(createFileDiagnostic(sourceFile, range.pos, range.end - range.pos, Diagnostics._0_has_no_matching_1, name + (isStart ? "-start" : "-end"), name + (isStart ? "-end" : "-start")));
++        }
+ 
+         return diagnostics;
+     }
+@@ -2948,7 +2954,10 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         // Diagnostics are only reported if there is no comment directive preceding them
+         // This will modify the directives map by marking "used" ones with a corresponding diagnostic
+         const directives = createCommentDirectivesMap(sourceFile, commentDirectives);
+-        const diagnostics = flatDiagnostics.filter(diagnostic => markPrecedingCommentDirectiveLine(diagnostic, directives) === -1);
++        const diagnostics = flatDiagnostics.filter(diagnostic =>
++            markPrecedingCommentDirectiveLine(diagnostic, directives) === -1 &&
++            !(diagnostic.file && directives.markBlockUsed(diagnostic.start!, diagnostic.code))
++        );
+ 
+         return { diagnostics, directives };
+     }
+@@ -2973,7 +2982,7 @@ export function createProgram(_rootNamesOrOptions: readonly string[] | CreatePro
+         let line = computeLineAndCharacterOfPosition(lineStarts, start!).line - 1; // TODO: GH#18217
+         while (line >= 0) {
+             // As soon as that line is known to have a comment directive, use that
+-            if (directives.markUsed(line)) {
++            if (directives.markUsed(line, diagnostic.code)) {
+                 return line;
+             }
+ 
+diff --git a/src/compiler/scanner.ts b/src/compiler/scanner.ts
+index 343df39ad..3685e6fdc 100644
+--- a/src/compiler/scanner.ts
++++ b/src/compiler/scanner.ts
+@@ -346,12 +346,17 @@ const unicodeESNextIdentifierPart = [48, 57, 65, 90, 95, 95, 97, 122, 170, 170,
+ /**
+  * Test for whether a single line comment with leading whitespace trimmed's text contains a directive.
+  */
+-const commentDirectiveRegExSingleLine = /^\/\/\/?\s*@(ts-expect-error|ts-ignore)/;
++const commentDirectiveRegExSingleLine = /^\/\/\/?\s*@(ts-expect-error|ts-ignore)(?:(-start|-end)(?![\w-]))?/;
+ 
+ /**
+  * Test for whether a multi-line comment with leading whitespace trimmed's last line contains a directive.
+  */
+-const commentDirectiveRegExMultiLine = /^(?:\/|\*)*\s*@(ts-expect-error|ts-ignore)/;
++const commentDirectiveRegExMultiLine = /^(?:\/|\*)*\s*@(ts-expect-error|ts-ignore)(?:(-start|-end)(?![\w-]))?/;
++
++/**
++ * One error code after a comment directive, the way errors show it: `TS2345` or `ts(2345)`.
++ */
++const commentDirectiveCodeRegEx = /[\s:,)([-]*ts\(?(\d{4,6})(?![\w-])/iy;
+ 
+ const jsDocSeeOrLink = /@(?:see|link)/i;
+ 
+@@ -3621,8 +3626,8 @@ export function createScanner(
+         commentDirectiveRegEx: RegExp,
+         lineStart: number,
+     ) {
+-        const type = getDirectiveFromComment(text.trimStart(), commentDirectiveRegEx);
+-        if (type === undefined) {
++        const directive = getDirectiveFromComment(text.trimStart(), commentDirectiveRegEx);
++        if (directive === undefined) {
+             return commentDirectives;
+         }
+ 
+@@ -3630,26 +3635,38 @@ export function createScanner(
+             commentDirectives,
+             {
+                 range: { pos: lineStart, end: pos },
+-                type,
++                ...directive,
+             },
+         );
+     }
+ 
+-    function getDirectiveFromComment(text: string, commentDirectiveRegEx: RegExp) {
++    function getDirectiveFromComment(text: string, commentDirectiveRegEx: RegExp): Pick<CommentDirective, "type" | "codes"> | undefined {
+         const match = commentDirectiveRegEx.exec(text);
+         if (!match) {
+             return undefined;
+         }
+ 
+-        switch (match[1]) {
+-            case "ts-expect-error":
+-                return CommentDirectiveType.ExpectError;
+-
+-            case "ts-ignore":
+-                return CommentDirectiveType.Ignore;
++        const codes = getCodesOfDirective(text, match[0].length);
++        const isExpectError = match[1] === "ts-expect-error";
++        switch (match[2]) {
++            case "-start":
++                return { type: isExpectError ? CommentDirectiveType.ExpectErrorStart : CommentDirectiveType.IgnoreStart, codes };
++            case "-end":
++                return { type: isExpectError ? CommentDirectiveType.ExpectErrorEnd : CommentDirectiveType.IgnoreEnd };
++            default:
++                return { type: isExpectError ? CommentDirectiveType.ExpectError : CommentDirectiveType.Ignore, codes };
+         }
++    }
+ 
+-        return undefined;
++    /** Reads codes up to the first word that is not one. The rest is the reason: `@ts-ignore TS2345: wrong in their types`. */
++    function getCodesOfDirective(text: string, start: number): number[] | undefined {
++        let codes: number[] | undefined;
++        commentDirectiveCodeRegEx.lastIndex = start;
++        let match: RegExpExecArray | null; // eslint-disable-line no-restricted-syntax
++        while (match = commentDirectiveCodeRegEx.exec(text)) {
++            codes = append(codes, +match[1]);
++        }
++        return codes;
+     }
+ 
+     /**
+diff --git a/src/compiler/types.ts b/src/compiler/types.ts
+index 4d8d22afb..df840cf64 100644
+--- a/src/compiler/types.ts
++++ b/src/compiler/types.ts
+@@ -4483,12 +4483,18 @@ export interface SourceFile extends ReadonlyPragmaContext {}
+ export interface CommentDirective {
+     range: TextRange;
+     type: CommentDirectiveType;
++    /** The only errors the directive is about, from `@ts-ignore TS2345`. Not set: all errors. */
++    codes?: readonly number[];
+ }
+ 
+ /** @internal */
+ export const enum CommentDirectiveType {
+     ExpectError,
+     Ignore,
++    ExpectErrorStart,
++    ExpectErrorEnd,
++    IgnoreStart,
++    IgnoreEnd,
+ }
+ 
+ export interface Bundle extends Node {
+@@ -10434,7 +10440,11 @@ export interface PragmaMap extends Map<string, PragmaPseudoMap[keyof PragmaPseud
+ /** @internal */
+ export interface CommentDirectivesMap {
+     getUnusedExpectations(): CommentDirective[];
+-    markUsed(matchedLine: number): boolean;
++    /** Starts of a block without an end, and ends without a start. */
++    getUnmatched(): CommentDirective[];
++    markUsed(matchedLine: number, code: number): boolean;
++    /** The same for a block around `position`. */
++    markBlockUsed(position: number, code: number): boolean;
+ }
+ 
+ export interface UserPreferences {
+diff --git a/src/compiler/utilities.ts b/src/compiler/utilities.ts
+index 38425f9ab..5a45e91fa 100644
+--- a/src/compiler/utilities.ts
++++ b/src/compiler/utilities.ts
+@@ -15,7 +15,6 @@ import {
+     AnyImportSyntax,
+     AnyValidImportOrReExport,
+     append,
+-    arrayFrom,
+     ArrayLiteralExpression,
+     ArrayTypeNode,
+     ArrowFunction,
+@@ -147,6 +146,7 @@ import {
+     findBestPatternMatch,
+     findIndex,
+     findLast,
++    findLastIndex,
+     firstDefined,
+     firstOrUndefined,
+     flatMap,
+@@ -529,6 +529,7 @@ import {
+     skipTrivia,
+     SnippetKind,
+     some,
++    sortAndDeduplicate,
+     SortedArray,
+     SourceFile,
+     SourceFileLike,
+@@ -1207,29 +1208,61 @@ export function isPinnedComment(text: string, start: number): boolean {
+ 
+ /** @internal */
+ export function createCommentDirectivesMap(sourceFile: SourceFile, commentDirectives: CommentDirective[]): CommentDirectivesMap {
+-    const directivesByLine = new Map(
+-        commentDirectives.map(commentDirective => [
+-            `${getLineAndCharacterOfPosition(sourceFile, commentDirective.range.end).line}`,
+-            commentDirective,
+-        ]),
+-    );
+-
+-    const usedLines = new Map<string, boolean>();
++    const directivesByLine = new Map<number, CommentDirective>();
++    // Everything from a start to its end. A block inside another one comes after it.
++    const blocks: { directive: CommentDirective; end: number; }[] = [];
++    const open: typeof blocks = [];
++    const unmatched: CommentDirective[] = [];
++    const used = new Set<CommentDirective>();
++
++    // After an edit, the list can have a comment twice and out of order.
++    for (const directive of sortAndDeduplicate(commentDirectives, (a, b) => compareValues(a.range.pos, b.range.pos))) {
++        switch (directive.type) {
++            case CommentDirectiveType.ExpectErrorStart:
++            case CommentDirectiveType.IgnoreStart:
++                // Until its end is found, a block goes on to the end of the file.
++                const block = { directive, end: Infinity };
++                blocks.push(block);
++                open.push(block);
++                break;
++            case CommentDirectiveType.ExpectErrorEnd:
++            case CommentDirectiveType.IgnoreEnd:
++                const start = directive.type === CommentDirectiveType.IgnoreEnd ? CommentDirectiveType.IgnoreStart : CommentDirectiveType.ExpectErrorStart;
++                if (lastOrUndefined(open)?.directive.type === start) {
++                    open.pop()!.end = directive.range.pos;
++                }
++                else {
++                    unmatched.push(directive);
++                }
++                break;
++            default:
++                directivesByLine.set(getLineAndCharacterOfPosition(sourceFile, directive.range.end).line, directive);
++        }
++    }
++    unmatched.push(...open.map(block => block.directive));
+ 
+-    return { getUnusedExpectations, markUsed };
++    return { getUnusedExpectations, getUnmatched: () => unmatched, markUsed, markBlockUsed };
+ 
+     function getUnusedExpectations() {
+-        return arrayFrom(directivesByLine.entries())
+-            .filter(([line, directive]) => directive.type === CommentDirectiveType.ExpectError && !usedLines.get(line))
+-            .map(([_, directive]) => directive);
++        return [...directivesByLine.values(), ...blocks.map(block => block.directive)]
++            .filter(directive => (directive.type === CommentDirectiveType.ExpectError || directive.type === CommentDirectiveType.ExpectErrorStart) && !used.has(directive));
++    }
++
++    function markUsed(line: number, code: number) {
++        const directive = directivesByLine.get(line);
++        return !!directive && markUsedFor(directive, code);
+     }
+ 
+-    function markUsed(line: number) {
+-        if (!directivesByLine.has(`${line}`)) {
++    function markBlockUsed(position: number, code: number) {
++        // The innermost block that is about this error takes it.
++        return findLastIndex(blocks, ({ directive, end }) => directive.range.end <= position && position < end && markUsedFor(directive, code)) >= 0;
++    }
++
++    function markUsedFor(directive: CommentDirective, code: number) {
++        if (directive.codes && !directive.codes.includes(code)) {
+             return false;
+         }
+-
+-        usedLines.set(`${line}`, true);
++        used.add(directive);
+         return true;
+     }
+ }
+diff --git a/tests/baselines/reference/tsIgnoreBlocks.errors.txt b/tests/baselines/reference/tsIgnoreBlocks.errors.txt
+new file mode 100644
+index 000000000..c84624af7
+--- /dev/null
++++ b/tests/baselines/reference/tsIgnoreBlocks.errors.txt
+@@ -0,0 +1,127 @@
++a.ts(7,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++a.ts(11,10): error TS2554: Expected 1 arguments, but got 2.
++a.ts(27,1): error TS2578: Unused '@ts-expect-error' directive.
++a.ts(32,1): error TS2578: Unused '@ts-expect-error' directive.
++codes.ts(4,10): error TS2554: Expected 1 arguments, but got 2.
++codes.ts(11,1): error TS2578: Unused '@ts-expect-error' directive.
++codes.ts(12,10): error TS2554: Expected 1 arguments, but got 2.
++jsx.tsx(8,12): error TS2322: Type 'string' is not assignable to type 'number'.
++unmatched.ts(1,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++unmatched.ts(2,1): error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++unmatched.ts(3,7): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++unmatched.ts(4,1): error TS100020: '@ts-expect-error-start' has no matching '@ts-expect-error-end'.
++unmatched.ts(6,1): error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++unmatched.ts(7,1): error TS100020: '@ts-ignore-start' has no matching '@ts-ignore-end'.
++
++
++==== takes.d.ts (0 errors) ====
++    declare function takes(n: number): void;
++    
++==== a.ts (4 errors) ====
++    // @ts-ignore-start
++    import { nothing } from "not-installed";
++    import {
++        more,
++    } from "also-not-installed";
++    // @ts-ignore-end
++    takes("the line after a block");
++          ~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++    
++    /* @ts-ignore-start TS2345: only this error */
++    takes("one");
++    takes(1, 2);
++             ~
++!!! error TS2554: Expected 1 arguments, but got 2.
++    /* @ts-ignore-end */
++    
++    // @ts-ignore-start
++    // @ts-ignore-start TS2554
++    takes("outer block");
++    takes(1, 2);
++    // @ts-ignore-end
++    takes("outer block");
++    // @ts-ignore-end
++    
++    // @ts-expect-error-start
++    takes("one");
++    takes("two");
++    // @ts-expect-error-end
++    
++    // @ts-expect-error-start
++    ~~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS2578: Unused '@ts-expect-error' directive.
++    takes(1);
++    // @ts-expect-error-end
++    
++    // @ts-ignore-start
++    // @ts-expect-error
++    ~~~~~~~~~~~~~~~~~~~
++!!! error TS2578: Unused '@ts-expect-error' directive.
++    takes(1);
++    // @ts-ignore-end
++    
++==== codes.ts (3 errors) ====
++    // @ts-ignore TS2345
++    takes("ignored");
++    // @ts-ignore TS2345
++    takes(1, 2);
++             ~
++!!! error TS2554: Expected 1 arguments, but got 2.
++    // @ts-ignore TS2345, TS2554
++    takes(1, 2);
++    // @ts-ignore: TS2345 (their types are wrong)
++    takes("ignored");
++    // @ts-expect-error ts(2554)
++    takes(1, 2);
++    // @ts-expect-error TS2345
++    ~~~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS2578: Unused '@ts-expect-error' directive.
++    takes(1, 2);
++             ~
++!!! error TS2554: Expected 1 arguments, but got 2.
++    // @ts-ignore TS2345
++    // @ts-ignore TS2554
++    takes(1, 2);
++    // @ts-ignore TS4 is not a code
++    takes("ignored");
++    // @ts-ignore see TS2554
++    takes("ignored");
++    
++==== unmatched.ts (6 errors) ====
++    takes("before");
++          ~~~~~~~~
++!!! error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++    // @ts-ignore-end
++    ~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++    takes("between");
++          ~~~~~~~~~
++!!! error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
++    // @ts-expect-error-start
++    ~~~~~~~~~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-expect-error-start' has no matching '@ts-expect-error-end'.
++    takes("expected");
++    // @ts-ignore-end
++    ~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-ignore-end' has no matching '@ts-ignore-start'.
++    // @ts-ignore-start
++    ~~~~~~~~~~~~~~~~~~~
++!!! error TS100020: '@ts-ignore-start' has no matching '@ts-ignore-end'.
++    takes("to the end of the file");
++    
++==== jsx.tsx (1 errors) ====
++    declare namespace JSX { interface IntrinsicElements { b: { n: number; children?: any } } interface Element {} }
++    const x = (
++        <b n={1}>
++            {/* @ts-ignore-start */}
++            <b n="1" />
++            <b n="2" />
++            {/* @ts-ignore-end */}
++            <b n="3" />
++               ~
++!!! error TS2322: Type 'string' is not assignable to type 'number'.
++!!! related TS6500 jsx.tsx:1:60: The expected type comes from property 'n' which is declared here on type '{ n: number; children?: any; }'
++        </b>
++    );
++    
+\ No newline at end of file
+diff --git a/tests/cases/compiler/tsIgnoreBlocks.ts b/tests/cases/compiler/tsIgnoreBlocks.ts
+new file mode 100644
+index 000000000..b5c285e72
+--- /dev/null
++++ b/tests/cases/compiler/tsIgnoreBlocks.ts
+@@ -0,0 +1,86 @@
++// @strict: true
++// @noEmit: true
++// @jsx: preserve
++// @noTypesAndSymbols: true
++// @filename: takes.d.ts
++declare function takes(n: number): void;
++
++// @filename: a.ts
++
++// @ts-ignore-start
++import { nothing } from "not-installed";
++import {
++    more,
++} from "also-not-installed";
++// @ts-ignore-end
++takes("the line after a block");
++
++/* @ts-ignore-start TS2345: only this error */
++takes("one");
++takes(1, 2);
++/* @ts-ignore-end */
++
++// @ts-ignore-start
++// @ts-ignore-start TS2554
++takes("outer block");
++takes(1, 2);
++// @ts-ignore-end
++takes("outer block");
++// @ts-ignore-end
++
++// @ts-expect-error-start
++takes("one");
++takes("two");
++// @ts-expect-error-end
++
++// @ts-expect-error-start
++takes(1);
++// @ts-expect-error-end
++
++// @ts-ignore-start
++// @ts-expect-error
++takes(1);
++// @ts-ignore-end
++
++// @filename: codes.ts
++// @ts-ignore TS2345
++takes("ignored");
++// @ts-ignore TS2345
++takes(1, 2);
++// @ts-ignore TS2345, TS2554
++takes(1, 2);
++// @ts-ignore: TS2345 (their types are wrong)
++takes("ignored");
++// @ts-expect-error ts(2554)
++takes(1, 2);
++// @ts-expect-error TS2345
++takes(1, 2);
++// @ts-ignore TS2345
++// @ts-ignore TS2554
++takes(1, 2);
++// @ts-ignore TS4 is not a code
++takes("ignored");
++// @ts-ignore see TS2554
++takes("ignored");
++
++// @filename: unmatched.ts
++takes("before");
++// @ts-ignore-end
++takes("between");
++// @ts-expect-error-start
++takes("expected");
++// @ts-ignore-end
++// @ts-ignore-start
++takes("to the end of the file");
++
++// @filename: jsx.tsx
++declare namespace JSX { interface IntrinsicElements { b: { n: number; children?: any } } interface Element {} }
++const x = (
++    <b n={1}>
++        {/* @ts-ignore-start */}
++        <b n="1" />
++        <b n="2" />
++        {/* @ts-ignore-end */}
++        <b n="3" />
++    </b>
++);
