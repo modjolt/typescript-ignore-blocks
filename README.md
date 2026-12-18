@@ -3,7 +3,7 @@
 <!-- modjolt:generated start -->
 <img src="images/modjolt-mark.png" alt="ModJolt" width="160">
 
-**Official ModJolt mod.** Not endorsed by Microsoft or the TypeScript project.
+**Official [ModJolt](https://github.com/modjolt/modjolt) mod.** ModJolt: you describe the feature you want in an app, Claude Code builds it, and ModJolt keeps it working when the app updates. Not endorsed by Microsoft or the TypeScript project.
 
 ![VS Code: three imports are underlined in red, ts-ignore-start and ts-ignore-end around them remove the errors, and ts-ignore with the code TS2322 removes one more](images/ignore-blocks.gif)
 
